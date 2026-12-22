@@ -1,0 +1,135 @@
+{
+  "http": {
+    "port": 8080,
+    "host": "0.0.0.0",
+    "basePath": "/file"
+  },
+
+  "web": "www",
+
+  #"https": {
+  #  "enabled": true,
+  #  "cert": "/opt/prosody/config/certs/smwrap.ru.crt",
+  #  "key": "/opt/prosody/config/certs/smwrap.ru.key"
+  #},
+
+  #
+  #"https": {
+  #  "enabled": true,
+  #  "cert": "/etc/letsencrypt/live/smwrap.ru/fullchain.pem",
+  #  "key": "/etc/letsencrypt/live/smwrap.ru/privkey.pem"
+  #},
+
+  #"https": {
+  #  "enabled": true,
+  #  "keystore": "/home/myasnikovia/JavaProject/FileServer_git/certs/keystore.p12",
+  #  "password": "changeit"
+  #},
+
+  # для Windows
+  "console": {
+    "shell": "cmd.exe",
+    "cwd": "C:/",
+    "timeoutSec": 3600,
+    "maxOutputBytes": 1048576
+  },
+
+  # для Linux
+  #"console": {
+  #  "shell": "",
+  #  "cwd": "/home/myasnikovia",
+  #  "timeoutSec": 300,
+  #  "maxOutputBytes": 1048576
+  #},
+
+  # для Termux
+  #"console": {
+  #  "shell": "/data/data/com.termux/files/usr/bin/bash",
+  #  "cwd": "/data/data/com.termux/files/home",
+  #  "timeoutSec": 300,
+  #   "maxOutputBytes": 1048576
+  #},
+
+
+  "videochat": {
+    "enabled": true,
+    "port": 8081,
+    "wsGuid": "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+  },
+
+  # ------------------------------------------------------------
+  # DESKTOP — персональный рабочий стол
+  # ------------------------------------------------------------
+  # Каждый пользователь получает СВОЙ рабочий стол: сервер
+  # отдаёт виртуальный share «Desktop» как каталог
+  #   <root>/<username>          (для анонима — <root>/anonymous)
+  # На рабочем столе хранятся файлы/папки/ярлыки пользователя.
+  "desktop": {
+    # enabled: true — включить рабочий стол, false — отключить
+    "enabled": true,
+    # root: базовая папка рабочих столов.
+    #   Варианты: "Desktop" (относительно каталога запуска) |
+    #             "C:/FileServer/Desktop" | "/srv/fileserver/Desktop"
+    "root": "Desktop"
+  },
+
+  # ------------------------------------------------------------
+  # MISPHERE — конвертация dual-fisheye → equirectangular (360°)
+  # ------------------------------------------------------------
+  # Склейка двух снимков «рыбий глаз» (Xiaomi Mi Sphere и др.)
+  # в одну панораму. Работает на OpenCV (локальные share).
+  "misphere": {
+    # enabled: true — включить конвертер, false — отключить
+    "enabled": true
+  },
+
+  "users": [
+    {
+      "name": "admin",
+      "password": "admin",
+      "quota": -1,
+      "console": true
+    }
+  ],
+
+  "shares": [
+    {
+      "name": "",
+      "physical": "C:/ProjectJava/FileServer.git",
+      "type": "folder",
+      "access": ["read", "write", "delete"],
+      "anonymous": false,
+      "users": ["myasnikovia", "olga", "admin"],
+      "quota": -1
+    },
+    {
+      "name": "Public",
+      "physical": "/mnt/ntfs-disk/MyCloudsTemp",
+      "type": "folder",
+      "access": ["read"],
+      "anonymous": true,
+      "users": [],
+      "quota": 10
+    },
+    {
+      "name": "logo.png",
+      "physical": "D:/Public/logo.png",
+      "type": "file",
+      "access": ["read"],
+      "anonymous": true,
+      "users": []
+    },
+    {
+      "name": "SMWRAP_Server",
+      "physical": "",
+      "URL": "https://www.smwrap.ru/file",
+      "user_name": "XXXXXXX",
+      "user_pass": "XXXXXXXX",
+      "type": "folder",
+      "access": ["read", "write", "delete"],
+      "anonymous": false,
+      "users": ["myasnikovia", "olga", "admin"],
+      "quota": -1
+    }
+  ]
+}
