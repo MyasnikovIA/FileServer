@@ -1,0 +1,1559 @@
+package ru.miacomsoft.server;
+
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.util.*;
+import java.nio.file.AtomicMoveNotSupportedException;
+
+public class ApiHandler implements HttpHandler {
+
+    @Override
+    public void handle(HttpExchange ex) throws IOException {
+        if (FileServer.handleOptions(ex)) return;
+
+        String path = FileServer.stripBase(ex.getRequestURI().getPath());
+        String method = ex.getRequestMethod().toUpperCase();
+        Map<String, String> q = FileServer.parseQuery(ex.getRequestURI().getQuery());
+
+        if (path.startsWith("/api/public/")) {
+            handlePublic(ex, path);
+            return;
+        }
+        if ("/api/login".equals(path)) {
+            handleLogin(ex, method, q);
+            return;
+        }
+        if ("/api/logout".equals(path)) {
+            handleLogout(ex, method, q);
+            return;
+        }
+
+        AuthService.Session session = FileServer.auth().authenticate(ex);
+        if (session == null) {
+            ex.getResponseHeaders().set("WWW-Authenticate", "Basic realm=\"FileServer\"");
+            FileServer.sendError(ex, 401, "Unauthorized");
+            return;
+        }
+
+        try {
+            switch (path) {
+                case "/api/info":    handleInfo(ex, method, session);      return;
+                case "/api/whoami":  handleWhoami(ex, method, session);    return;
+                case "/api/list":    handleList(ex, method, q, session);   return;
+                case "/api/stat":    handleStat(ex, method, q, session);   return;
+                case "/api/read":    handleRead(ex, method, q, session);   return;
+                case "/api/write":   handleWrite(ex, method, q, session);  return;
+                case "/api/mkdir":   handleMkdir(ex, method, q, session);  return;
+                case "/api/delete":  handleDelete(ex, method, q, session); return;
+                case "/api/move":    handleMove(ex, method, q, session);   return;
+                case "/api/copy":    handleCopy(ex, method, q, session);   return;
+
+                case "/api/server-copy":        handleServerCopy(ex, method, session);     return;
+                case "/api/server-copy/status": handleCopyStatus(ex, method, q);           return;
+                case "/api/server-copy/list":   handleCopyList(ex, method, session);       return;
+                case "/api/server-copy/cancel": handleCopyCancel(ex, method, q, session);  return;
+
+                case "/api/misphere/models": handleMisphereModels(ex, method);          return;
+                case "/api/misphere/start":  handleMisphereStart(ex, method, session);  return;
+                case "/api/misphere/status": handleMisphereStatus(ex, method, q);       return;
+                case "/api/misphere/list":   handleMisphereList(ex, method, session);   return;
+                case "/api/misphere/cancel": handleMisphereCancel(ex, method, q, session); return;
+
+                default:
+                    if (tryApiSharePath(ex, path)) return;
+                    FileServer.sendError(ex, 404, "Unknown endpoint: " + path);
+            }
+        } catch (NoSuchFileException e) {
+            FileServer.sendError(ex, 404, "Not found: " + e.getFile());
+        } catch (java.util.NoSuchElementException e) {
+            FileServer.sendError(ex, 404, e.getMessage());
+        } catch (SecurityException e) {
+            FileServer.sendError(ex, 403, "Forbidden: " + e.getMessage());
+        } catch (QuotaService.QuotaExceededException e) {
+            JSONObject o = new JSONObject();
+            o.put("error", "Quota exceeded");
+            o.put("scope", e.scope);
+            o.put("quotaMb", e.quotaMb);
+            o.put("usedBytes", e.usedBytes);
+            o.put("freeBytes", e.freeBytes);
+            o.put("deltaBytes", e.deltaBytes);
+            o.put("status", 507);
+            FileServer.sendJson(ex, 507, o.toString());
+        } catch (IllegalArgumentException e) {
+            FileServer.sendError(ex, 400, "Bad request: " + e.getMessage());
+        } catch (Exception e) {
+            e.printStackTrace();
+            FileServer.sendError(ex, 500, "Server error: " + e.getMessage());
+        }
+    }
+
+    private boolean tryApiSharePath(HttpExchange ex, String path) throws IOException {
+        if (!path.startsWith("/api/")) return false;
+        String after = path.substring("/api/".length());
+        if (after.isEmpty()) return false;
+        int slash = after.indexOf('/');
+        String shareName = slash < 0 ? after : after.substring(0, slash);
+        String relDecoded = slash < 0 ? "" : after.substring(slash + 1);
+        if (shareName.isEmpty()) return false;
+
+        Config.Share share = FileServer.config().findShare(shareName);
+        RootHandler rh = FileServer.rootHandler();
+        if (rh == null) return false;
+        if (share != null) {
+            rh.serveFromShare(ex, share, relDecoded);
+            return true;
+        }
+        Config.Share rootShare = FileServer.config().findRootShare();
+        if (rootShare != null) {
+            rh.serveFromShare(ex, rootShare, after);
+            return true;
+        }
+        return false;
+    }
+
+    // ============================================================
+    // LOGIN / LOGOUT / WHOAMI
+    // ============================================================
+
+    private void handleLogin(HttpExchange ex, String method, Map<String, String> q)
+            throws IOException {
+        String user = null, pass = null;
+        if ("POST".equals(method)) {
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            try (InputStream is = ex.getRequestBody()) {
+                byte[] tmp = new byte[4096];
+                int n;
+                while ((n = is.read(tmp)) > 0) buf.write(tmp, 0, n);
+            }
+            String body = new String(buf.toByteArray(), StandardCharsets.UTF_8).trim();
+            if (body.startsWith("{")) {
+                try {
+                    JSONObject jo = new JSONObject(body);
+                    user = jo.optString("user", jo.optString("username", ""));
+                    pass = jo.optString("pass", jo.optString("password", ""));
+                } catch (Exception e) {
+                    FileServer.sendError(ex, 400, "Invalid JSON body");
+                    return;
+                }
+            } else {
+                Map<String, String> fq = FileServer.parseQuery(body);
+                user = fq.get("user");
+                if (user == null) user = fq.get("username");
+                pass = fq.get("pass");
+                if (pass == null) pass = fq.get("password");
+            }
+        } else if ("GET".equals(method)) {
+            user = q.get("user");
+            if (user == null) user = q.get("username");
+            pass = q.get("pass");
+            if (pass == null) pass = q.get("password");
+        } else {
+            FileServer.sendError(ex, 405, "Method not allowed");
+            return;
+        }
+
+        if (user == null || user.trim().isEmpty()) {
+            FileServer.sendError(ex, 400, "user is required");
+            return;
+        }
+        user = user.trim();
+        if (pass == null) pass = "";
+
+        Config.User u = FileServer.config().users.get(user);
+        if (u == null || !Objects.equals(u.password == null ? "" : u.password, pass)) {
+            FileServer.sendError(ex, 401, "Invalid credentials");
+            return;
+        }
+
+        TokenService.Token t = FileServer.tokens().issue(user);
+
+        long ttlSec = TokenService.TTL_MS / 1000;
+        ex.getResponseHeaders().add("Set-Cookie",
+                AuthService.AUTH_COOKIE_NAME + "=" + t.value +
+                        "; Path=/; Max-Age=" + ttlSec + "; SameSite=Lax");
+
+        JSONObject resp = new JSONObject();
+        resp.put("ok", true);
+        resp.put("token", t.value);
+        resp.put("user", user);
+        resp.put("issuedAt", t.issuedAt);
+        resp.put("expiresAt", t.expiresAt);
+        resp.put("ttlMs", TokenService.TTL_MS);
+        FileServer.sendJson(ex, 200, resp.toString());
+    }
+
+    private void handleLogout(HttpExchange ex, String method, Map<String, String> q)
+            throws IOException {
+        String token = null;
+        if ("POST".equals(method)) {
+            ByteArrayOutputStream buf = new ByteArrayOutputStream();
+            try (InputStream is = ex.getRequestBody()) {
+                byte[] tmp = new byte[4096];
+                int n;
+                while ((n = is.read(tmp)) > 0) buf.write(tmp, 0, n);
+            }
+            String body = new String(buf.toByteArray(), StandardCharsets.UTF_8).trim();
+            if (body.startsWith("{")) {
+                try {
+                    JSONObject jo = new JSONObject(body);
+                    token = jo.optString("token", "");
+                } catch (Exception e) { /* ignore */ }
+            } else {
+                token = FileServer.parseQuery(body).get("token");
+            }
+        } else if ("GET".equals(method)) {
+            token = q.get("token");
+        } else {
+            FileServer.sendError(ex, 405, "Method not allowed");
+            return;
+        }
+
+        if (token == null || token.isEmpty()) {
+            String h = ex.getRequestHeaders().getFirst("Authorization");
+            if (h != null && h.startsWith("Bearer ")) {
+                token = h.substring("Bearer ".length()).trim();
+            }
+        }
+        if (token == null || token.isEmpty()) {
+            String cookieHeader = ex.getRequestHeaders().getFirst("Cookie");
+            if (cookieHeader != null) {
+                String cookieToken = AuthService.parseCookieValue(
+                        cookieHeader, AuthService.AUTH_COOKIE_NAME);
+                if (cookieToken != null) token = cookieToken;
+            }
+        }
+        if (token != null && !token.isEmpty()) {
+            FileServer.tokens().revoke(token);
+        }
+
+        ex.getResponseHeaders().add("Set-Cookie",
+                AuthService.AUTH_COOKIE_NAME +
+                        "=; Path=/; Max-Age=0; SameSite=Lax");
+
+        JSONObject ok = new JSONObject();
+        ok.put("ok", true);
+        FileServer.sendJson(ex, 200, ok.toString());
+    }
+
+    private void handleWhoami(HttpExchange ex, String method, AuthService.Session s)
+            throws IOException {
+        if (!"GET".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        JSONObject o = new JSONObject();
+        o.put("anonymous", s.anonymous);
+        o.put("username", s.username == null ? JSONObject.NULL : s.username);
+        if (s.user != null) {
+            o.put("quotaMb", s.user.quotaMb);
+            o.put("console", s.user.consoleEnabled);
+        }
+        FileServer.sendJson(ex, 200, o.toString());
+    }
+
+    // ============================================================
+    // INFO
+    // ============================================================
+
+    private void handleInfo(HttpExchange ex, String method, AuthService.Session s)
+            throws IOException {
+        if (!"GET".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        JSONObject info = new JSONObject();
+        info.put("type", "filesystem");
+        info.put("version", "1.7");
+        info.put("anonymous", s.anonymous);
+        info.put("username", s.username == null ? JSONObject.NULL : s.username);
+        info.put("console", s.user != null && s.user.consoleEnabled);
+        info.put("videoChatEnabled", FileServer.config().videoChatEnabled);
+        info.put("videoChatPort", FileServer.config().videoChatPort);
+
+        boolean hermesAvailable = FileServer.config().hermesEnabled
+                && s.user != null && s.user.consoleEnabled;
+        info.put("hermesEnabled", hermesAvailable);
+        info.put("hermesTitle",   FileServer.config().hermesTitle);
+        info.put("hermesIcon",    FileServer.config().hermesIcon);
+
+        long userQuotaMb = -1;
+        if (s.user != null && s.user.hasQuota()) userQuotaMb = s.user.quotaMb;
+        info.put("userQuotaMb", userQuotaMb);
+        info.put("userUsedBytes", FileServer.quota().getUserUsedBytes(s));
+        JSONArray sharesArr = new JSONArray();
+        for (Config.Share sh : FileServer.config().shares) {
+            if (!FileServer.auth().shareVisible(s, sh)) continue;
+            JSONObject so = new JSONObject();
+            so.put("name", sh.isRoot() ? "" : sh.name);
+            so.put("type", sh.type);
+            so.put("access", new JSONArray(sh.access));
+            so.put("quotaMb", sh.quotaMb);
+            so.put("usedBytes", FileServer.quota().getShareUsedBytes(sh));
+            so.put("root", sh.isRoot());
+            if (sh.isRemote()) {
+                so.put("remote", true);
+                so.put("remoteUrl", sh.remoteUrl);
+                so.put("readonly", !sh.hasWrite());
+            }
+            sharesArr.put(so);
+        }
+        if (FileServer.config().desktopShareEnabled()) {
+            Config.Share dsh = FileServer.config().buildDesktopShare(s.username);
+            JSONObject so = new JSONObject();
+            so.put("name", "Desktop");
+            so.put("type", "folder");
+            so.put("access", new JSONArray(dsh.access));
+            so.put("quotaMb", -1);
+            so.put("usedBytes", 0);
+            so.put("root", false);
+            sharesArr.put(so);
+        }
+        info.put("shares", sharesArr);
+        FileServer.sendJson(ex, 200, info.toString());
+    }
+
+    // ============================================================
+    // LIST
+    // ============================================================
+
+    private void handleList(HttpExchange ex, String method, Map<String, String> q,
+                            AuthService.Session s) throws IOException {
+        if (!"GET".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        String vpath = q.getOrDefault("path", "");
+        boolean recursive = "1".equals(q.get("recursive")) || "true".equals(q.get("recursive"));
+        String norm = FileService.normalize(vpath);
+
+        JSONArray entries;
+        if (norm.isEmpty()) {
+            entries = listRoot(s);
+        } else {
+            VirtualResolver.Resolved r = VirtualResolver.resolve(
+                    FileServer.auth(), s, norm, "read");
+            if (r.share.isFile()) {
+                entries = new JSONArray();
+            } else if (r.isRemote) {
+                // NEW: remote list
+                JSONObject data = RemoteShareService.list(r.share, r.relPath, recursive);
+                JSONArray remoteEntries = data.optJSONArray("entries");
+                entries = new JSONArray();
+                String prefix = r.share.isRoot() ? "" : (r.share.name + "/");
+                if (remoteEntries != null) {
+                    for (int i = 0; i < remoteEntries.length(); i++) {
+                        JSONObject eo = remoteEntries.getJSONObject(i);
+                        String ep = eo.optString("path", "");
+                        String stripped = stripRemoteSharePrefix(ep, r.share);
+                        eo.put("path", prefix + stripped);
+                        entries.put(eo);
+                    }
+                }
+            } else {
+                Path root = r.share.physicalPath();
+                List<Map<String, Object>> list = FileService.list(root, r.relPath, recursive);
+                String prefix = r.share.isRoot() ? "" : (r.share.name + "/");
+                entries = new JSONArray();
+                for (Map<String, Object> e : list) {
+                    JSONObject eo = new JSONObject(e);
+                    eo.put("path", prefix + e.get("path"));
+                    entries.put(eo);
+                }
+            }
+        }
+        JSONObject resp = new JSONObject();
+        resp.put("path", norm);
+        resp.put("recursive", recursive);
+        resp.put("entries", entries);
+        FileServer.sendJson(ex, 200, resp.toString());
+    }
+
+    private static String stripRemoteSharePrefix(String entryPath, Config.Share share) {
+        String phys = FileService.normalize(share.physical == null ? "" : share.physical);
+        String ep = FileService.normalize(entryPath == null ? "" : entryPath);
+        if (phys.isEmpty()) return ep;
+        if (ep.equals(phys)) return "";
+        String pref = phys + "/";
+        if (ep.startsWith(pref)) return ep.substring(pref.length());
+        return ep;
+    }
+
+    private JSONArray listRoot(AuthService.Session s) {
+        JSONArray arr = new JSONArray();
+        Set<String> explicitNames = new HashSet<>();
+        for (Config.Share sh : FileServer.config().shares) {
+            if (!sh.isRoot()) explicitNames.add(sh.name);
+        }
+        Config.Share rootShare = FileServer.config().findRootShare();
+        if (rootShare != null && FileServer.auth().canRead(s, rootShare)) {
+            try {
+                if (rootShare.isRemote()) {
+                    // NEW: remote root share
+                    JSONObject data = RemoteShareService.list(rootShare, "", false);
+                    JSONArray remoteEntries = data.optJSONArray("entries");
+                    if (remoteEntries != null) {
+                        for (int i = 0; i < remoteEntries.length(); i++) {
+                            JSONObject eo = remoteEntries.getJSONObject(i);
+                            String ep = eo.optString("path", "");
+                            String stripped = stripRemoteSharePrefix(ep, rootShare);
+                            String entryName = eo.optString("name", "");
+                            if (explicitNames.contains(entryName)) continue;
+                            eo.put("path", stripped);
+                            arr.put(eo);
+                        }
+                    }
+                } else {
+                    Path root = rootShare.physicalPath();
+                    List<Map<String, Object>> list = FileService.list(root, "", false);
+                    for (Map<String, Object> e : list) {
+                        String entryName = String.valueOf(e.get("name"));
+                        if (explicitNames.contains(entryName)) continue;
+                        arr.put(new JSONObject(e));
+                    }
+                }
+            } catch (IOException e) {
+                System.err.println("[listRoot] root share not available: " + e.getMessage());
+            }
+        }
+        for (Config.Share sh : FileServer.config().shares) {
+            if (sh.isRoot()) continue;
+            if (!FileServer.auth().shareVisible(s, sh)) continue;
+            arr.put(shareEntry(sh));
+        }
+        if (FileServer.config().desktopShareEnabled()) {
+            arr.put(shareEntry(FileServer.config().buildDesktopShare(s.username)));
+        }
+        return arr;
+    }
+
+    private JSONObject shareEntry(Config.Share sh) {
+        JSONObject e = new JSONObject();
+        e.put("name", sh.name);
+        e.put("path", sh.name);
+        e.put("isFolder", sh.isFolder());
+        e.put("mtime", 0);
+        e.put("virtual", true);
+        e.put("quotaMb", sh.quotaMb);
+        e.put("usedBytes", FileServer.quota().getShareUsedBytes(sh));
+        e.put("access", new JSONArray(sh.access));
+        if (sh.isRemote()) {
+            e.put("remote", true);
+        }
+        if (sh.isFile()) {
+            try {
+                if (sh.isRemote()) {
+                    // NEW: remote file-share — размер берём с удалённого
+                    JSONObject rs = RemoteShareService.stat(sh, "");
+                    e.put("size", rs.optLong("size", 0));
+                    String ct = rs.optString("contentType", "");
+                    e.put("contentType", ct.isEmpty() ? "application/octet-stream" : ct);
+                    e.put("binary", true);
+                } else {
+                    e.put("size", Files.size(sh.physicalPath()));
+                    String ct = Files.probeContentType(sh.physicalPath());
+                    e.put("contentType", ct == null ? "application/octet-stream" : ct);
+                    e.put("binary", true);
+                }
+            } catch (IOException io) {
+                e.put("size", 0L);
+                e.put("contentType", "application/octet-stream");
+                e.put("binary", true);
+            }
+        } else {
+            e.put("size", 0L);
+            e.put("contentType", "");
+            e.put("binary", false);
+        }
+        return e;
+    }
+
+    // ============================================================
+    // STAT
+    // ============================================================
+
+    private void handleStat(HttpExchange ex, String method, Map<String, String> q,
+                            AuthService.Session s) throws IOException {
+        if (!"GET".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        String vpath = q.getOrDefault("path", "");
+        String norm = FileService.normalize(vpath);
+        if (norm.isEmpty()) {
+            JSONObject result = new JSONObject();
+            result.put("name", "/");
+            result.put("path", "");
+            result.put("isFolder", true);
+            result.put("size", 0L);
+            result.put("mtime", 0);
+            FileServer.sendJson(ex, 200, result.toString());
+            return;
+        }
+        VirtualResolver.Resolved r = VirtualResolver.resolve(
+                FileServer.auth(), s, norm, "read");
+
+        if (r.relPath.isEmpty() && !r.share.isRoot()) {
+            JSONObject e = new JSONObject();
+            e.put("name", r.share.name);
+            e.put("path", r.share.name);
+            e.put("isFolder", r.share.isFolder());
+            e.put("mtime", 0);
+            e.put("virtual", true);
+            e.put("quotaMb", r.share.quotaMb);
+            e.put("usedBytes", FileServer.quota().getShareUsedBytes(r.share));
+            e.put("access", new JSONArray(r.share.access));
+            if (r.share.isFile()) {
+                try {
+                    if (r.isRemote) {
+                        JSONObject rs = RemoteShareService.stat(r.share, "");
+                        e.put("size", rs.optLong("size", 0));
+                        String ct = rs.optString("contentType", "");
+                        e.put("contentType", ct.isEmpty() ? "application/octet-stream" : ct);
+                        e.put("binary", true);
+                    } else {
+                        e.put("size", Files.size(r.physicalPath));
+                        String ct = Files.probeContentType(r.physicalPath);
+                        e.put("contentType", ct == null ? "application/octet-stream" : ct);
+                        e.put("binary", true);
+                    }
+                } catch (IOException io) {
+                    e.put("size", 0L);
+                    e.put("contentType", "application/octet-stream");
+                    e.put("binary", true);
+                }
+            } else {
+                e.put("size", 0L);
+                e.put("contentType", "");
+                e.put("binary", false);
+            }
+            FileServer.sendJson(ex, 200, e.toString());
+            return;
+        }
+
+        if (r.isRemote) {
+            JSONObject rs = RemoteShareService.stat(r.share, r.relPath);
+            String ep = rs.optString("path", "");
+            String stripped = stripRemoteSharePrefix(ep, r.share);
+            String prefix = r.share.isRoot() ? "" : (r.share.name + "/");
+            rs.put("path", prefix + stripped);
+            FileServer.sendJson(ex, 200, rs.toString());
+            return;
+        }
+
+        Map<String, Object> stat = FileService.stat(r.share.physicalPath(), r.relPath);
+        JSONObject eo = new JSONObject(stat);
+        String prefix = r.share.isRoot() ? "" : (r.share.name + "/");
+        eo.put("path", prefix + stat.get("path"));
+        FileServer.sendJson(ex, 200, eo.toString());
+    }
+
+    // ============================================================
+    // READ
+    // ============================================================
+
+    private void handleRead(HttpExchange ex, String method, Map<String, String> q,
+                            AuthService.Session s) throws IOException {
+        if (!"GET".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        String vpath = q.getOrDefault("path", "");
+        String norm = FileService.normalize(vpath);
+        if (norm.isEmpty()) { FileServer.sendError(ex, 400, "path is required"); return; }
+        VirtualResolver.Resolved r = VirtualResolver.resolve(
+                FileServer.auth(), s, norm, "read");
+
+        // NEW: remote read
+        if (r.isRemote) {
+            RemoteShareService.serveToHttpExchange(ex, r.share, r.relPath);
+            return;
+        }
+
+        if (r.share.isFile() && r.relPath.isEmpty()) {
+            serveFile(ex, r.physicalPath);
+            return;
+        }
+        if (r.share.isFolder()) {
+            Path fsPath = r.physicalPath;
+            if (!Files.isRegularFile(fsPath)) {
+                FileServer.sendError(ex, 404, "Not a file");
+                return;
+            }
+            serveFile(ex, fsPath);
+            return;
+        }
+        FileServer.sendError(ex, 400, "Cannot read");
+    }
+
+    private void serveFile(HttpExchange ex, Path fsPath) throws IOException {
+        if (!Files.isRegularFile(fsPath)) {
+            FileServer.sendError(ex, 404, "Not a file");
+            return;
+        }
+        StaticHandler.serveFileWithRange(
+                ex,
+                fsPath,
+                StaticHandler.detectContentType(fsPath));
+    }
+
+    // ============================================================
+    // WRITE
+    // ============================================================
+
+    private void handleWrite(HttpExchange ex, String method, Map<String, String> q,
+                             AuthService.Session s)
+            throws IOException, QuotaService.QuotaExceededException {
+
+        if (!"PUT".equals(method) && !"POST".equals(method)) {
+            FileServer.sendError(ex, 405, "Method not allowed");
+            return;
+        }
+        String vpath = q.getOrDefault("path", "");
+        String norm = FileService.normalize(vpath);
+        if (norm.isEmpty()) {
+            FileServer.sendError(ex, 400, "path is required");
+            return;
+        }
+
+        VirtualResolver.Resolved r = VirtualResolver.resolve(
+                FileServer.auth(), s, norm, "write");
+        if (r.share.isFile() && !r.relPath.isEmpty()) {
+            FileServer.sendError(ex, 400, "Cannot write into a file share");
+            return;
+        }
+
+        long contentLength = -1;
+        String clHeader = ex.getRequestHeaders().getFirst("Content-Length");
+        if (clHeader != null) {
+            try { contentLength = Long.parseLong(clHeader); } catch (NumberFormatException ignored) {}
+        }
+
+        // NEW: remote write
+        if (r.isRemote) {
+            String ct = ex.getRequestHeaders().getFirst("Content-Type");
+            try {
+                long total = RemoteShareService.write(
+                        r.share, r.relPath,
+                        ex.getRequestBody(), contentLength, ct);
+                JSONObject ok = new JSONObject();
+                ok.put("ok", true);
+                ok.put("path", norm);
+                ok.put("size", total);
+                FileServer.sendJson(ex, 200, ok.toString());
+            } catch (QuotaService.QuotaExceededException qee) {
+                throw qee;
+            }
+            return;
+        }
+
+        long existingSize = 0;
+        if (Files.isRegularFile(r.physicalPath)) {
+            try { existingSize = Files.size(r.physicalPath); } catch (IOException ignored) {}
+        }
+
+        if (contentLength > 0) {
+            long delta = contentLength - existingSize;
+            if (delta > 0) FileServer.quota().checkWriteQuota(r.share, s, delta);
+        }
+
+        Path parent = r.physicalPath.getParent();
+        if (parent != null && !Files.exists(parent)) Files.createDirectories(parent);
+
+        Path baseDir = (parent != null) ? parent : r.physicalPath.getParent();
+        Path tempFile = Files.createTempFile(baseDir, ".far-write-", ".tmp");
+
+        long totalRead = 0;
+        boolean moved = false;
+        try {
+            try (InputStream is = ex.getRequestBody();
+                 OutputStream os = Files.newOutputStream(tempFile,
+                         StandardOpenOption.WRITE,
+                         StandardOpenOption.TRUNCATE_EXISTING)) {
+
+                byte[] buffer = new byte[65536];
+                int n;
+                long nextQuotaCheck = 10L * 1024L * 1024L;
+                while ((n = is.read(buffer)) > 0) {
+                    totalRead += n;
+                    os.write(buffer, 0, n);
+
+                    if (contentLength < 0 && totalRead >= nextQuotaCheck) {
+                        nextQuotaCheck += 10L * 1024L * 1024L;
+                        long delta = totalRead - existingSize;
+                        if (delta > 0) {
+                            FileServer.quota().checkWriteQuota(r.share, s, delta);
+                        }
+                    }
+                }
+            }
+
+            long finalDelta = totalRead - existingSize;
+            if (finalDelta > 0) {
+                FileServer.quota().checkWriteQuota(r.share, s, finalDelta);
+            }
+
+            try {
+                Files.move(tempFile, r.physicalPath,
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException amnse) {
+                Files.move(tempFile, r.physicalPath,
+                        StandardCopyOption.REPLACE_EXISTING);
+            } catch (IOException ioe) {
+                Files.move(tempFile, r.physicalPath,
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+        } finally {
+            if (!moved) {
+                try { Files.deleteIfExists(tempFile); } catch (IOException ignored) {}
+            }
+        }
+
+        FileServer.quota().invalidate(r.share);
+
+        JSONObject ok = new JSONObject();
+        ok.put("ok", true);
+        ok.put("path", norm);
+        ok.put("size", totalRead);
+        FileServer.sendJson(ex, 200, ok.toString());
+    }
+
+    // ============================================================
+    // MKDIR
+    // ============================================================
+
+    private void handleMkdir(HttpExchange ex, String method, Map<String, String> q,
+                             AuthService.Session s) throws IOException {
+        if (!"POST".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        String vpath = q.getOrDefault("path", "");
+        String norm = FileService.normalize(vpath);
+        if (norm.isEmpty()) { FileServer.sendError(ex, 400, "path is required"); return; }
+        VirtualResolver.Resolved r = VirtualResolver.resolve(
+                FileServer.auth(), s, norm, "write");
+        if (!r.share.isFolder()) {
+            FileServer.sendError(ex, 400, "Cannot create inside file share");
+            return;
+        }
+
+        if (r.isRemote) {
+            RemoteShareService.mkdir(r.share, r.relPath);
+        } else {
+            Files.createDirectories(r.physicalPath);
+            FileServer.quota().invalidate(r.share);
+        }
+
+        JSONObject ok = new JSONObject();
+        ok.put("ok", true);
+        ok.put("path", norm);
+        FileServer.sendJson(ex, 200, ok.toString());
+    }
+
+    // ============================================================
+    // DELETE
+    // ============================================================
+
+    private void handleDelete(HttpExchange ex, String method, Map<String, String> q,
+                              AuthService.Session s) throws IOException {
+        if (!"DELETE".equals(method) && !"POST".equals(method)) {
+            FileServer.sendError(ex, 405, "Method not allowed"); return;
+        }
+        String vpath = q.getOrDefault("path", "");
+        String norm = FileService.normalize(vpath);
+        if (norm.isEmpty()) { FileServer.sendError(ex, 400, "path is required"); return; }
+        VirtualResolver.Resolved r = VirtualResolver.resolve(
+                FileServer.auth(), s, norm, "delete");
+        if (r.relPath.isEmpty() && !r.share.isRoot()) {
+            FileServer.sendError(ex, 400, "Cannot delete share root");
+            return;
+        }
+
+        if (r.isRemote) {
+            RemoteShareService.delete(r.share, r.relPath);
+        } else {
+            if (Files.exists(r.physicalPath)) {
+                FileService.delete(r.share.physicalPath(), r.relPath);
+            }
+            FileServer.quota().invalidate(r.share);
+        }
+
+        JSONObject ok = new JSONObject();
+        ok.put("ok", true);
+        ok.put("path", norm);
+        FileServer.sendJson(ex, 200, ok.toString());
+    }
+
+    // ============================================================
+    // MOVE
+    // ============================================================
+
+    private void handleMove(HttpExchange ex, String method, Map<String, String> q,
+                            AuthService.Session s)
+            throws IOException, QuotaService.QuotaExceededException {
+        if (!"POST".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        String fromV = FileService.normalize(q.getOrDefault("from", ""));
+        String toV   = FileService.normalize(q.getOrDefault("to", ""));
+        if (fromV.isEmpty() || toV.isEmpty()) {
+            FileServer.sendError(ex, 400, "from and to are required"); return;
+        }
+
+        VirtualResolver.Resolved rf = VirtualResolver.resolve(
+                FileServer.auth(), s, fromV, "delete");
+        VirtualResolver.Resolved rt = VirtualResolver.resolve(
+                FileServer.auth(), s, toV, "write");
+
+        if (rf.isRemote) {
+            try {
+                RemoteShareService.stat(rf.share, rf.relPath);
+            } catch (NoSuchFileException e) {
+                FileServer.sendError(ex, 404, "Source not found: " + fromV);
+                return;
+            }
+        } else {
+            if (!Files.exists(rf.physicalPath)) {
+                FileServer.sendError(ex, 404, "Source not found: " + fromV);
+                return;
+            }
+        }
+
+        if (rf.isRemote && rt.isRemote
+                && rf.share.remoteUrl.equals(rt.share.remoteUrl)) {
+            if (rf.share == rt.share) {
+                RemoteShareService.move(rf.share, rf.relPath, rt.relPath);
+            } else {
+                RemoteShareService.moveBetween(rf.share, rf.relPath,
+                        rt.share, rt.relPath);
+            }
+        } else if (!rf.isRemote && !rt.isRemote) {
+            if (rf.share != rt.share) {
+                long srcSize = FileService.sizeOf(rf.physicalPath);
+                FileServer.quota().checkWriteQuota(rt.share, s, srcSize);
+                copyAcrossShares(rf, rt);
+                FileService.delete(rf.share.physicalPath(), rf.relPath);
+            } else {
+                FileService.move(rf.share.physicalPath(), rf.relPath, rt.relPath);
+            }
+        } else {
+            copyRecursiveMixed(rf, rt);
+            deleteRecursiveMixed(rf);
+        }
+
+        if (!rf.isRemote) FileServer.quota().invalidate(rf.share);
+        if (!rt.isRemote && rt.share != rf.share) FileServer.quota().invalidate(rt.share);
+
+        JSONObject ok = new JSONObject();
+        ok.put("ok", true);
+        ok.put("from", fromV);
+        ok.put("to", toV);
+        FileServer.sendJson(ex, 200, ok.toString());
+    }
+
+    // ============================================================
+    // COPY
+    // ============================================================
+
+    private void handleCopy(HttpExchange ex, String method, Map<String, String> q,
+                            AuthService.Session s)
+            throws IOException, QuotaService.QuotaExceededException {
+        if (!"POST".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        String fromV = FileService.normalize(q.getOrDefault("from", ""));
+        String toV   = FileService.normalize(q.getOrDefault("to", ""));
+        if (fromV.isEmpty() || toV.isEmpty()) {
+            FileServer.sendError(ex, 400, "from and to are required"); return;
+        }
+
+        VirtualResolver.Resolved rf = VirtualResolver.resolve(
+                FileServer.auth(), s, fromV, "read");
+        VirtualResolver.Resolved rt = VirtualResolver.resolve(
+                FileServer.auth(), s, toV, "write");
+
+        if (rf.isRemote) {
+            try {
+                RemoteShareService.stat(rf.share, rf.relPath);
+            } catch (NoSuchFileException e) {
+                FileServer.sendError(ex, 404, "Source not found: " + fromV);
+                return;
+            }
+        } else {
+            if (!Files.exists(rf.physicalPath)) {
+                FileServer.sendError(ex, 404, "Source not found: " + fromV);
+                return;
+            }
+        }
+
+        if (rf.isRemote && rt.isRemote
+                && rf.share.remoteUrl.equals(rt.share.remoteUrl)) {
+            if (rf.share == rt.share) {
+                RemoteShareService.copy(rf.share, rf.relPath, rt.relPath);
+            } else {
+                RemoteShareService.copyBetween(rf.share, rf.relPath,
+                        rt.share, rt.relPath);
+            }
+        } else if (!rf.isRemote && !rt.isRemote) {
+            long srcSize = FileService.sizeOf(rf.physicalPath);
+            FileServer.quota().checkWriteQuota(rt.share, s, srcSize);
+            if (rf.share != rt.share) {
+                copyAcrossShares(rf, rt);
+            } else {
+                FileService.copy(rf.share.physicalPath(), rf.relPath, rt.relPath);
+            }
+        } else {
+            long srcSize = 0;
+            try {
+                if (rf.isRemote) {
+                    JSONObject st = RemoteShareService.stat(rf.share, rf.relPath);
+                    srcSize = st.optLong("size", 0);
+                } else {
+                    srcSize = FileService.sizeOf(rf.physicalPath);
+                }
+            } catch (IOException ignored) {}
+            if (srcSize > 0) {
+                FileServer.quota().checkWriteQuota(rt.share, s, srcSize);
+            }
+            copyRecursiveMixed(rf, rt);
+        }
+
+        if (!rt.isRemote) FileServer.quota().invalidate(rt.share);
+
+        JSONObject ok = new JSONObject();
+        ok.put("ok", true);
+        ok.put("from", fromV);
+        ok.put("to", toV);
+        FileServer.sendJson(ex, 200, ok.toString());
+    }
+
+    private void copyAcrossShares(VirtualResolver.Resolved rf,
+                                  VirtualResolver.Resolved rt) throws IOException {
+        Path src = rf.physicalPath;
+        Path dst = rt.physicalPath;
+        if (Files.isDirectory(src)) {
+            Files.createDirectories(dst);
+            try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(src)) {
+                for (Path child : stream) {
+                    Path target = dst.resolve(child.getFileName().toString());
+                    if (Files.isDirectory(child)) {
+                        Files.createDirectories(target);
+                        copyDirRecursive(child, target);
+                    } else {
+                        Files.copy(child, target,
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                }
+            }
+        } else {
+            Path parent = dst.getParent();
+            if (parent != null && !Files.exists(parent)) Files.createDirectories(parent);
+            Files.copy(src, dst, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
+    private void copyDirRecursive(Path src, Path dst) throws IOException {
+        try (java.nio.file.DirectoryStream<Path> stream = Files.newDirectoryStream(src)) {
+            for (Path child : stream) {
+                Path target = dst.resolve(child.getFileName().toString());
+                if (Files.isDirectory(child)) {
+                    Files.createDirectories(target);
+                    copyDirRecursive(child, target);
+                } else {
+                    Files.copy(child, target,
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+            }
+        }
+    }
+
+    // ============================================================
+    // MIXED copy / delete (local↔remote, remote↔remote с разных серверов)
+    // ============================================================
+
+    private static String joinRel(String base, String name) {
+        String b = FileService.normalize(base == null ? "" : base);
+        String n = FileService.normalize(name == null ? "" : name);
+        if (b.isEmpty()) return n;
+        if (n.isEmpty()) return b;
+        return b + "/" + n;
+    }
+
+    private void copyRecursiveMixed(VirtualResolver.Resolved src,
+                                    VirtualResolver.Resolved dst) throws IOException {
+        boolean srcIsFolder;
+        if (src.isRemote) {
+            JSONObject st = RemoteShareService.stat(src.share, src.relPath);
+            srcIsFolder = st.optBoolean("isFolder", false);
+        } else {
+            srcIsFolder = Files.isDirectory(src.physicalPath);
+        }
+
+        if (srcIsFolder) {
+            if (dst.isRemote) {
+                try {
+                    RemoteShareService.mkdir(dst.share, dst.relPath);
+                } catch (IOException e) { /* ignore */ }
+            } else {
+                Files.createDirectories(dst.physicalPath);
+            }
+
+            List<Map<String, Object>> children = new ArrayList<>();
+            if (src.isRemote) {
+                JSONObject data = RemoteShareService.list(src.share, src.relPath, false);
+                JSONArray entries = data.optJSONArray("entries");
+                if (entries != null) {
+                    for (int i = 0; i < entries.length(); i++) {
+                        JSONObject eo = entries.getJSONObject(i);
+                        Map<String, Object> m = new LinkedHashMap<>();
+                        m.put("name", eo.optString("name", ""));
+                        m.put("isFolder", eo.optBoolean("isFolder", false));
+                        children.add(m);
+                    }
+                }
+            } else {
+                try (java.nio.file.DirectoryStream<Path> ds =
+                             Files.newDirectoryStream(src.physicalPath)) {
+                    for (Path p : ds) {
+                        Map<String, Object> m = new LinkedHashMap<>();
+                        m.put("name", p.getFileName().toString());
+                        m.put("isFolder", Files.isDirectory(p));
+                        children.add(m);
+                    }
+                }
+            }
+
+            for (Map<String, Object> child : children) {
+                String name = String.valueOf(child.get("name"));
+
+                VirtualResolver.Resolved rfc = new VirtualResolver.Resolved();
+                rfc.share = src.share;
+                rfc.relPath = joinRel(src.relPath, name);
+                rfc.isRemote = src.isRemote;
+                rfc.physicalPath = src.isRemote ? null : src.physicalPath.resolve(name);
+                rfc.remotePath = src.isRemote
+                        ? RemoteShareService.buildRemotePath(src.share, rfc.relPath) : null;
+
+                VirtualResolver.Resolved rtc = new VirtualResolver.Resolved();
+                rtc.share = dst.share;
+                rtc.relPath = joinRel(dst.relPath, name);
+                rtc.isRemote = dst.isRemote;
+                rtc.physicalPath = dst.isRemote ? null : dst.physicalPath.resolve(name);
+                rtc.remotePath = dst.isRemote
+                        ? RemoteShareService.buildRemotePath(dst.share, rtc.relPath) : null;
+
+                copyRecursiveMixed(rfc, rtc);
+            }
+        } else {
+            if (src.isRemote && dst.isRemote) {
+                RemoteShareService.ReadResult rr =
+                        RemoteShareService.read(src.share, src.relPath, null);
+                try {
+                    try {
+                        RemoteShareService.write(dst.share, dst.relPath,
+                                rr.body, rr.contentLength, rr.contentType);
+                    } catch (QuotaService.QuotaExceededException qee) {
+                        throw new IOException(qee);
+                    }
+                } finally {
+                    rr.close();
+                }
+            } else if (src.isRemote && !dst.isRemote) {
+                RemoteShareService.ReadResult rr =
+                        RemoteShareService.read(src.share, src.relPath, null);
+                try {
+                    Path parent = dst.physicalPath.getParent();
+                    if (parent != null && !Files.exists(parent)) Files.createDirectories(parent);
+                    Path temp = Files.createTempFile(parent, ".far-copy-", ".tmp");
+                    try {
+                        try (OutputStream os = Files.newOutputStream(temp,
+                                StandardOpenOption.WRITE,
+                                StandardOpenOption.TRUNCATE_EXISTING)) {
+                            byte[] buf = new byte[65536];
+                            int n;
+                            while ((n = rr.body.read(buf)) > 0) os.write(buf, 0, n);
+                        }
+                        try {
+                            Files.move(temp, dst.physicalPath,
+                                    StandardCopyOption.REPLACE_EXISTING,
+                                    StandardCopyOption.ATOMIC_MOVE);
+                        } catch (IOException fail) {
+                            Files.move(temp, dst.physicalPath,
+                                    StandardCopyOption.REPLACE_EXISTING);
+                        }
+                    } finally {
+                        try { Files.deleteIfExists(temp); } catch (IOException ignored) {}
+                    }
+                } finally {
+                    rr.close();
+                }
+            } else if (!src.isRemote && dst.isRemote) {
+                try (InputStream in = Files.newInputStream(src.physicalPath)) {
+                    long size = Files.size(src.physicalPath);
+                    String ct = Files.probeContentType(src.physicalPath);
+                    try {
+                        RemoteShareService.write(dst.share, dst.relPath, in, size, ct);
+                    } catch (QuotaService.QuotaExceededException qee) {
+                        throw new IOException(qee);
+                    }
+                }
+            } else {
+                Path parent = dst.physicalPath.getParent();
+                if (parent != null && !Files.exists(parent)) Files.createDirectories(parent);
+                Files.copy(src.physicalPath, dst.physicalPath,
+                        StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+    }
+
+    private void deleteRecursiveMixed(VirtualResolver.Resolved src) throws IOException {
+        boolean isFolder;
+        if (src.isRemote) {
+            JSONObject st = RemoteShareService.stat(src.share, src.relPath);
+            isFolder = st.optBoolean("isFolder", false);
+        } else {
+            isFolder = Files.isDirectory(src.physicalPath);
+        }
+
+        if (isFolder) {
+            List<Map<String, Object>> children = new ArrayList<>();
+            if (src.isRemote) {
+                JSONObject data = RemoteShareService.list(src.share, src.relPath, false);
+                JSONArray entries = data.optJSONArray("entries");
+                if (entries != null) {
+                    for (int i = 0; i < entries.length(); i++) {
+                        JSONObject eo = entries.getJSONObject(i);
+                        Map<String, Object> m = new LinkedHashMap<>();
+                        m.put("name", eo.optString("name", ""));
+                        m.put("isFolder", eo.optBoolean("isFolder", false));
+                        children.add(m);
+                    }
+                }
+            } else {
+                try (java.nio.file.DirectoryStream<Path> ds =
+                             Files.newDirectoryStream(src.physicalPath)) {
+                    for (Path p : ds) {
+                        Map<String, Object> m = new LinkedHashMap<>();
+                        m.put("name", p.getFileName().toString());
+                        m.put("isFolder", Files.isDirectory(p));
+                        children.add(m);
+                    }
+                }
+            }
+
+            for (Map<String, Object> child : children) {
+                String name = String.valueOf(child.get("name"));
+                VirtualResolver.Resolved c = new VirtualResolver.Resolved();
+                c.share = src.share;
+                c.relPath = joinRel(src.relPath, name);
+                c.isRemote = src.isRemote;
+                c.physicalPath = src.isRemote ? null : src.physicalPath.resolve(name);
+                c.remotePath = src.isRemote
+                        ? RemoteShareService.buildRemotePath(src.share, c.relPath) : null;
+                deleteRecursiveMixed(c);
+            }
+        }
+
+        if (src.isRemote) {
+            try {
+                RemoteShareService.delete(src.share, src.relPath);
+            } catch (IOException e) {
+                // ignore
+            }
+        } else {
+            if (Files.exists(src.physicalPath)) {
+                FileService.delete(src.share.physicalPath(), src.relPath);
+            }
+        }
+    }
+
+    // ============================================================
+    // PUBLIC
+    // ============================================================
+
+    private void handlePublic(HttpExchange ex, String path) throws IOException {
+        String after = path.substring("/api/public/".length());
+        int slash = after.indexOf('/');
+        String shareName = slash < 0 ? after : after.substring(0, slash);
+        String rel  = slash < 0 ? "" : after.substring(slash + 1);
+        try { shareName = FileServer.urlDecode(shareName); } catch (Exception ignored) {}
+        try { rel = FileServer.urlDecode(rel); } catch (Exception ignored) {}
+        Config.Share sh = FileServer.auth().findPublicShare(shareName);
+        if (sh == null) {
+            FileServer.sendError(ex, 403, "Not public: " + shareName);
+            return;
+        }
+
+        // NEW: remote public share
+        if (sh.isRemote()) {
+            String relNorm = FileService.normalize(rel);
+            if (sh.isFile() && !relNorm.isEmpty()) {
+                FileServer.sendError(ex, 404, "Not a file");
+                return;
+            }
+            RemoteShareService.serveToHttpExchange(ex, sh, relNorm);
+            return;
+        }
+
+        Path fsPath;
+        if (sh.isFile() && rel.isEmpty()) {
+            fsPath = sh.physicalPath();
+        } else if (sh.isFolder()) {
+            Path root = sh.physicalPath();
+            Path resolved = rel.isEmpty() ? root : root.resolve(rel).normalize();
+            if (!resolved.startsWith(root)) {
+                FileServer.sendError(ex, 403, "Path escapes share");
+                return;
+            }
+            fsPath = resolved;
+        } else {
+            FileServer.sendError(ex, 404, "Not a file");
+            return;
+        }
+        if (!Files.isRegularFile(fsPath)) {
+            FileServer.sendError(ex, 404, "Not a file");
+            return;
+        }
+        serveFile(ex, fsPath);
+    }
+
+    // ============================================================
+    // SERVER-COPY
+    // ============================================================
+
+    private void handleServerCopy(HttpExchange ex, String method,
+                                  AuthService.Session s) throws IOException {
+        if (!"POST".equals(method)) {
+            FileServer.sendError(ex, 405, "Method not allowed");
+            return;
+        }
+        if (FileServer.serverCopy() == null) {
+            FileServer.sendError(ex, 503, "ServerCopyService not available");
+            return;
+        }
+
+        String body;
+        try {
+            body = readJsonBody(ex, 64 * 1024);
+        } catch (IOException io) {
+            FileServer.sendError(ex, 400, "Cannot read body: " + io.getMessage());
+            return;
+        }
+        if (body.isEmpty()) {
+            FileServer.sendError(ex, 400, "Empty JSON body");
+            return;
+        }
+
+        JSONObject req;
+        try { req = new JSONObject(body); }
+        catch (Exception e) { FileServer.sendError(ex, 400, "Invalid JSON body"); return; }
+
+        String mode = req.optString("mode", "").trim().toLowerCase();
+        if (mode.isEmpty()) {
+            FileServer.sendError(ex, 400, "mode is required (local|push|pull|relay)");
+            return;
+        }
+
+        ServerCopyService.Task t = new ServerCopyService.Task();
+        t.mode        = mode;
+        t.username    = s == null ? null : s.username;
+        t.isAnonymous = s == null || s.anonymous;
+
+        switch (mode) {
+            case "local":
+                t.srcPath = req.optString("srcPath", "").trim();
+                t.dstPath = req.optString("dstPath", "").trim();
+                if (t.srcPath.isEmpty() || t.dstPath.isEmpty()) {
+                    FileServer.sendError(ex, 400, "local mode requires srcPath and dstPath");
+                    return;
+                }
+                break;
+
+            case "push":
+                t.srcPath  = req.optString("srcPath", "").trim();
+                t.dstUrl   = trimUrl(req.optString("dstUrl", ""));
+                t.dstPath  = req.optString("dstPath", "").trim();
+                t.dstToken = req.optString("dstToken", null);
+                if (t.srcPath.isEmpty() || t.dstUrl.isEmpty() || t.dstPath.isEmpty()) {
+                    FileServer.sendError(ex, 400, "push mode requires srcPath, dstUrl, dstPath");
+                    return;
+                }
+                break;
+
+            case "pull":
+                t.srcUrl   = trimUrl(req.optString("srcUrl", ""));
+                t.srcPath  = req.optString("srcPath", "").trim();
+                t.srcToken = req.optString("srcToken", null);
+                t.dstPath  = req.optString("dstPath", "").trim();
+                if (t.srcUrl.isEmpty() || t.srcPath.isEmpty() || t.dstPath.isEmpty()) {
+                    FileServer.sendError(ex, 400, "pull mode requires srcUrl, srcPath, dstPath");
+                    return;
+                }
+                break;
+
+            case "relay":
+                t.srcUrl   = trimUrl(req.optString("srcUrl", ""));
+                t.srcPath  = req.optString("srcPath", "").trim();
+                t.srcToken = req.optString("srcToken", null);
+                t.dstUrl   = trimUrl(req.optString("dstUrl", ""));
+                t.dstPath  = req.optString("dstPath", "").trim();
+                t.dstToken = req.optString("dstToken", null);
+                if (t.srcUrl.isEmpty() || t.srcPath.isEmpty()
+                        || t.dstUrl.isEmpty() || t.dstPath.isEmpty()) {
+                    FileServer.sendError(ex, 400,
+                            "relay mode requires srcUrl, srcPath, dstUrl, dstPath");
+                    return;
+                }
+                break;
+
+            default:
+                FileServer.sendError(ex, 400, "Unknown mode: " + mode);
+                return;
+        }
+
+        ServerCopyService.Task started = FileServer.serverCopy().start(t);
+
+        JSONObject resp = new JSONObject();
+        resp.put("ok", true);
+        resp.put("taskId", started.id);
+        resp.put("task", started.toJson());
+        FileServer.sendJson(ex, 200, resp.toString());
+    }
+
+    private void handleCopyStatus(HttpExchange ex, String method,
+                                  Map<String, String> q) throws IOException {
+        if (!"GET".equals(method)) {
+            FileServer.sendError(ex, 405, "Method not allowed");
+            return;
+        }
+        String id = q.get("taskId");
+        if (id == null || id.isEmpty()) {
+            FileServer.sendError(ex, 400, "taskId is required");
+            return;
+        }
+        ServerCopyService.Task t = FileServer.serverCopy() == null
+                ? null : FileServer.serverCopy().get(id);
+        if (t == null) {
+            FileServer.sendError(ex, 404, "Task not found: " + id);
+            return;
+        }
+        FileServer.sendJson(ex, 200, t.toJson().toString());
+    }
+
+    private void handleCopyList(HttpExchange ex, String method,
+                                AuthService.Session s) throws IOException {
+        if (!"GET".equals(method)) {
+            FileServer.sendError(ex, 405, "Method not allowed");
+            return;
+        }
+        if (s == null || s.anonymous) {
+            FileServer.sendError(ex, 403, "Authenticated users only");
+            return;
+        }
+        JSONArray arr = new JSONArray();
+        ServerCopyService svc = FileServer.serverCopy();
+        if (svc != null) {
+            for (ServerCopyService.Task t : svc.list().values()) {
+                if (!Objects.equals(t.username, s.username)) continue;
+                arr.put(t.toJson());
+            }
+        }
+        JSONObject resp = new JSONObject();
+        resp.put("tasks", arr);
+        FileServer.sendJson(ex, 200, resp.toString());
+    }
+
+    private void handleCopyCancel(HttpExchange ex, String method,
+                                  Map<String, String> q,
+                                  AuthService.Session s) throws IOException {
+        if (!"POST".equals(method)) {
+            FileServer.sendError(ex, 405, "Method not allowed");
+            return;
+        }
+        String id = q.get("taskId");
+        if (id == null || id.isEmpty()) {
+            FileServer.sendError(ex, 400, "taskId is required");
+            return;
+        }
+        ServerCopyService svc = FileServer.serverCopy();
+        if (svc == null) {
+            FileServer.sendError(ex, 503, "ServerCopyService not available");
+            return;
+        }
+        ServerCopyService.Task t = svc.get(id);
+        if (t == null) {
+            FileServer.sendError(ex, 404, "Task not found: " + id);
+            return;
+        }
+        if (s != null && !s.anonymous
+                && !Objects.equals(t.username, s.username)) {
+            FileServer.sendError(ex, 403, "Not your task");
+            return;
+        }
+        boolean ok = svc.cancel(id);
+        JSONObject resp = new JSONObject();
+        resp.put("ok", ok);
+        resp.put("taskId", id);
+        FileServer.sendJson(ex, 200, resp.toString());
+    }
+
+    private String trimUrl(String u) {
+        if (u == null) return "";
+        u = u.trim();
+        while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+        return u;
+    }
+
+    private String readJsonBody(HttpExchange ex, int maxBytes) throws IOException {
+        try (InputStream is = ex.getRequestBody();
+             ByteArrayOutputStream buf = new ByteArrayOutputStream()) {
+            byte[] tmp = new byte[8192];
+            int n;
+            int total = 0;
+            while ((n = is.read(tmp)) > 0) {
+                total += n;
+                if (total > maxBytes) throw new IOException("Body too large");
+                buf.write(tmp, 0, n);
+            }
+            return new String(buf.toByteArray(), StandardCharsets.UTF_8).trim();
+        }
+    }
+
+    // ============================================================
+    // MISPHERE — конвертация dual-fisheye → equirectangular
+    // ============================================================
+
+    private static final Object[][] MISPHERE_MODELS = {
+            {"MI_SPHERE",         "Xiaomi Mi Sphere (Mijia)",      195.0, false},
+            {"INSTA360_ONE_X",    "Insta360 One X",                200.0, false},
+            {"INSTA360_ONE_X2",   "Insta360 One X2",               200.0, false},
+            {"INSTA360_ONE_X3",   "Insta360 One X3",               200.0, false},
+            {"INSTA360_ONE_R",    "Insta360 One R (360 lens)",     200.0, false},
+            {"RICOH_THETA_S",     "Ricoh Theta S",                 190.0, false},
+            {"RICOH_THETA_V",     "Ricoh Theta V",                 190.0, false},
+            {"RICOH_THETA_Z1",    "Ricoh Theta Z1",                190.0, false},
+            {"SAMSUNG_GEAR_360",  "Samsung Gear 360 (2016/2017)",  195.0, false},
+            {"LG_360_CAM",        "LG 360 Cam",                    195.0, false},
+            {"GARMIN_VIRB_360",   "Garmin VIRB 360",               195.0, false},
+            {"YI_360",            "YI 360 VR",                     195.0, false},
+            {"KODAK_PIXPRO_SP360","Kodak PIXPRO SP360 4K (dual)",  197.0, false},
+            {"CUSTOM",            "Custom / Manual FOV",           195.0, false}
+    };
+
+    private void handleMisphereModels(HttpExchange ex, String method) throws IOException {
+        if (!"GET".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        JSONArray models = new JSONArray();
+        for (Object[] m : MISPHERE_MODELS) {
+            JSONObject o = new JSONObject();
+            o.put("id", (String) m[0]);
+            o.put("displayName", (String) m[1]);
+            o.put("defaultFov", (double) m[2]);
+            o.put("flipY", (boolean) m[3]);
+            models.put(o);
+        }
+        JSONObject resp = new JSONObject();
+        resp.put("models", models);
+        FileServer.sendJson(ex, 200, resp.toString());
+    }
+
+    private void handleMisphereStart(HttpExchange ex, String method,
+                                     AuthService.Session session) throws IOException {
+        if (!"POST".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        if (!FileServer.config().misphereEnabled) {
+            FileServer.sendError(ex, 503, "MiSphere converter disabled");
+            return;
+        }
+
+        String body = readJsonBody(ex, 1 << 20);
+        JSONObject req;
+        try {
+            req = new JSONObject(body);
+        } catch (Exception e) {
+            FileServer.sendError(ex, 400, "Invalid JSON body");
+            return;
+        }
+
+        String mode = req.optString("mode", "single");
+        MISphereService.Task t = new MISphereService.Task();
+        t.mode = mode;
+        t.srcPath = req.optString("srcPath", "");
+        t.dstPath = req.optString("dstPath", "");
+        t.srcDir  = req.optString("srcDir", "");
+        t.dstDir  = req.optString("dstDir", "");
+        t.outputPrefix = req.optString("outputPrefix", "");
+        t.fov = req.optDouble("fov", MISphereConverter.DEFAULT_FOV);
+        t.flipY = req.optBoolean("flipY", false);
+        t.quality = req.optInt("quality", MISphereConverter.DEFAULT_QUALITY);
+        t.checkFormat = req.optBoolean("checkFormat", true);
+        t.username = session == null ? null : session.username;
+        t.isAnonymous = session == null || session.anonymous;
+
+        if ("single".equals(mode)) {
+            if (t.srcPath.isEmpty() || t.dstPath.isEmpty()) {
+                FileServer.sendError(ex, 400, "srcPath and dstPath are required for single mode");
+                return;
+            }
+        } else if ("batch".equals(mode)) {
+            if (t.srcDir.isEmpty() || t.dstDir.isEmpty()) {
+                FileServer.sendError(ex, 400, "srcDir and dstDir are required for batch mode");
+                return;
+            }
+        } else {
+            FileServer.sendError(ex, 400, "Unknown mode: " + mode);
+            return;
+        }
+
+        MISphereService.Task started = MISphereService.get().start(t);
+        JSONObject resp = new JSONObject();
+        resp.put("ok", true);
+        resp.put("taskId", started.id);
+        resp.put("task", started.toJson());
+        FileServer.sendJson(ex, 200, resp.toString());
+    }
+
+    private void handleMisphereStatus(HttpExchange ex, String method,
+                                      Map<String, String> q) throws IOException {
+        if (!"GET".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        String id = q.getOrDefault("taskId", "");
+        MISphereService.Task t = MISphereService.get().get(id);
+        if (t == null) {
+            FileServer.sendError(ex, 404, "Task not found: " + id);
+            return;
+        }
+        JSONObject o = t.toJson();
+        o.put("ok", true);
+        FileServer.sendJson(ex, 200, o.toString());
+    }
+
+    private void handleMisphereList(HttpExchange ex, String method,
+                                    AuthService.Session session) throws IOException {
+        if (!"GET".equals(method)) { FileServer.sendError(ex, 405, "Method not allowed"); return; }
+        JSONArray arr = new JSONArray();
+        for (MISphereService.Task t : MISphereService.get().list().values()) {
+            if (session != null && !session.anonymous
+                    && !Objects.equals(t.username, session.username)) continue;
+            arr.put(t.toJson());
+        }
+        JSONObject resp = new JSONObject();
+        resp.put("tasks", arr);
+        FileServer.sendJson(ex, 200, resp.toString());
+    }
+
+    private void handleMisphereCancel(HttpExchange ex, String method,
+                                      Map<String, String> q,
+                                      AuthService.Session session) throws IOException {
+        if (!"POST".equals(method) && !"GET".equals(method)) {
+            FileServer.sendError(ex, 405, "Method not allowed");
+            return;
+        }
+        String id = q.getOrDefault("taskId", "");
+        MISphereService.Task t = MISphereService.get().get(id);
+        if (t == null) {
+            FileServer.sendError(ex, 404, "Task not found: " + id);
+            return;
+        }
+        if (session != null && !session.anonymous
+                && !Objects.equals(t.username, session.username)) {
+            FileServer.sendError(ex, 403, "Not your task");
+            return;
+        }
+        boolean ok = MISphereService.get().cancel(id);
+        JSONObject resp = new JSONObject();
+        resp.put("ok", ok);
+        resp.put("taskId", id);
+        FileServer.sendJson(ex, 200, resp.toString());
+    }
+}
